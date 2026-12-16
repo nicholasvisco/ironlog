@@ -640,6 +640,21 @@ setInterval(()=>{const r=U.rest;if(!r)return;const left=Math.ceil((r.end-Date.no
 
 /* ---------- photo estimate ---------- */
 let SAMPLE=null;
+function getKey(){try{return localStorage.getItem('ironlog.key')||''}catch(e){return ''}}
+function keyBox(){
+  if(getKey())return '<div class="small muted">Using the API key saved on this device. <button class="link" data-a="clearkey">Remove key</button></div>';
+  return `<div class="stack" style="border:1px solid var(--line);border-radius:10px;padding:10px"><div class="small">To estimate photos outside Claude, add your own Anthropic API key. It stays on this device and is sent only to Anthropic with your photo. Each estimate costs a few cents. Get a key at console.anthropic.com.</div><input id="akey" type="password" placeholder="sk-ant-..." autocomplete="off" aria-label="Anthropic API key"><button class="btn ghost sm" data-a="savekey">Save key</button></div>`;
+}
+async function askApi(prompt,blob){
+  const b64=await new Promise((ok,no)=>{const fr=new FileReader();fr.onload=()=>ok(String(fr.result).split(',')[1]);fr.onerror=no;fr.readAsDataURL(blob)});
+  let res;
+  try{res=await fetch('https://api.anthropic.com/v1/messages',{method:'POST',headers:{'content-type':'application/json','x-api-key':getKey(),'anthropic-version':'2023-06-01','anthropic-dangerous-direct-browser-access':'true'},body:JSON.stringify({model:'claude-sonnet-5-5',max_tokens:1200,messages:[{role:'user',content:[{type:'image',source:{type:'base64',media_type:'image/jpeg',data:b64}},{type:'text',text:prompt}]}]})})}
+  catch(e){const x=new Error('net');x.apiMsg='No connection. Check your internet and try again.';throw x}
+  if(!res.ok){const x=new Error('api '+res.status);x.apiMsg=res.status===401?'Anthropic rejected the API key. Remove it and add it again.':res.status===429?'Too many requests. Wait a minute and try again.':'The estimate failed (error '+res.status+').';throw x}
+  const data=await res.json(),t=(data.content||[]).map(c=>c.text||'').join(''),m=t.match(/\{[\s\S]*\}/);
+  if(!m){const x=new Error('parse');x.apiMsg='Could not read the estimate. Try again.';throw x}
+  return JSON.parse(m[0]);
+}
 function shrinkImage(file,cb){
   const fr=new FileReader();
   fr.onload=()=>{const im=new Image();im.onload=()=>{const m=1024,k=Math.min(1,m/Math.max(im.width,im.height)),c=document.createElement('canvas');c.width=Math.round(im.width*k);c.height=Math.round(im.height*k);c.getContext('2d').drawImage(im,0,0,c.width,c.height);c.toBlob(b=>cb(b,c.toDataURL('image/jpeg',.7)),'image/jpeg',.8)};im.onerror=()=>toast('That image could not be read.');im.src=fr.result};
@@ -657,24 +672,26 @@ function sheetPhoto(s){
     <div id="ptot" class="num">${pTot()}</div><button class="btn block" data-a="photoadd">Add to ${esc(s.meal)}</button>${back}`;
   }
   return `${head('Estimate from photo')}
-  ${SAMPLE?'':'<div class="small" style="border:1px solid var(--line);border-radius:10px;padding:10px">Photo estimates work when this app is opened inside Claude. Here, you can send the photo to Claude in chat and add the result as a custom food.</div>'}
+  ${SAMPLE?'':keyBox()}
   ${s.img?`<img class="vision" style="aspect-ratio:4/3" src="${s.img}" alt="Your meal">`:''}
   <button class="btn ${s.img?'ghost':''} block" data-a="photopick">${s.img?'Choose a different photo':'Take or choose a photo'}</button>
   <label class="f">Anything the photo cannot show (optional)<input id="pnote" value="${esc(s.pnote||'')}" placeholder="e.g. cooked in 1 tbsp olive oil, about 6 oz chicken"></label>
-  <button class="btn block" data-a="photoest" ${s.img&&SAMPLE&&!s.busy?'':'disabled style="opacity:.45"'}>${s.busy?'Estimating…':'Estimate nutrition'}</button>${back}`;
+  <button class="btn block" data-a="photoest" ${s.img&&(SAMPLE||getKey())&&!s.busy?'':'disabled style="opacity:.45"'}>${s.busy?'Estimating…':'Estimate nutrition'}</button>${back}`;
 }
 Object.assign(A,{
 photo(){const s=U.sheet;s.step='photo';s.est=null;renderSheet()},
 photopick(){$('#mealfile').click()},
+savekey(){const k=($('#akey').value||'').trim();if(!/^sk-ant-/.test(k))return toast('That does not look like an Anthropic API key.');try{localStorage.setItem('ironlog.key',k)}catch(e){return toast('Could not save the key in this browser.')}const s=U.sheet;s.pnote=$('#pnote')?$('#pnote').value:s.pnote;renderSheet();toast('Key saved on this device.')},
+clearkey(){try{localStorage.removeItem('ironlog.key')}catch(e){}renderSheet()},
 async photoest(){
-  const s=U.sheet;if(!SAMPLE||!s.blob||s.busy)return;s.busy=true;s.pnote=$('#pnote')?$('#pnote').value:s.pnote;renderSheet();
+  const s=U.sheet;if(!(SAMPLE||getKey())||!s.blob||s.busy)return;s.busy=true;s.pnote=$('#pnote')?$('#pnote').value:s.pnote;renderSheet();
   const prompt=`You are a careful nutrition estimator. Look at the meal photo. List each distinct food, judge portion size from visual cues (plate or bowl size, utensils, hands), and give nutrition for the portion shown. Include hidden calories such as cooking oil or sauce when likely. Return ONLY JSON in this shape: {"items":[{"name":string,"portion":string,"cal":number,"p":number,"c":number,"f":number}],"low":number,"high":number,"note":string}. cal is kcal, p/c/f are grams, all for the whole portion shown. low and high are a plausible range for the total kcal. note is one short sentence on the biggest uncertainty. If the image is not food, return {"items":[],"low":0,"high":0,"note":"No food found"}.${s.pnote?' Extra info from the user: '+s.pnote:''}`;
   try{
-    const out=await SAMPLE.json(prompt,{images:[s.blob],modelTier:'default',cache:false});
+    const out=SAMPLE?await SAMPLE.json(prompt,{images:[s.blob],modelTier:'default',cache:false}):await askApi(prompt,s.blob);
     const items=(out&&out.items||[]).slice(0,12).map(i=>({name:String(i.name||'Food').slice(0,60),portion:String(i.portion||''),cal:+i.cal||0,p:+i.p||0,c:+i.c||0,f:+i.f||0,on:true}));
     if(!items.length){s.busy=false;renderSheet();return toast('No food found in that photo.')}
     s.est={items,low:+out.low||0,high:+out.high||0,note:out.note?String(out.note).slice(0,200):''};
-  }catch(err){toast(err&&err.code==='not_granted'?'Photo estimates were not allowed.':'Could not estimate that photo. Try again.')}
+  }catch(err){toast(err&&err.code==='not_granted'?'Photo estimates were not allowed.':(err&&err.apiMsg)||'Could not estimate that photo. Try again.')}
   s.busy=false;if(U.sheet===s)renderSheet();
 },
 pon(d,b){U.sheet.est.items[+d.n].on=b.checked;$('#ptot').innerHTML=pTot()},
